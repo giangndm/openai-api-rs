@@ -23,6 +23,7 @@ pub struct FunctionParameters {
 #[serde(rename_all = "lowercase")]
 pub enum JSONSchemaType {
     Object,
+    Integer,
     Number,
     String,
     Array,
