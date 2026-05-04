@@ -57,6 +57,7 @@ use serde::Serialize;
 use serde_json::{to_value, Value};
 use url::Url;
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::fs::{create_dir_all, File};
 use std::io::Read;
@@ -370,6 +371,7 @@ impl OpenAIClient {
                 response: Box::pin(response.bytes_stream()),
                 buffer: String::new(),
                 first_chunk: true,
+                pending_tool_calls: HashMap::new(),
             })
         } else {
             let error_text = response
