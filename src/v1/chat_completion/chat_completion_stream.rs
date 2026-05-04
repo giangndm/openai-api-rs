@@ -1,4 +1,6 @@
-use crate::v1::chat_completion::{Reasoning, ReasoningEffort, Tool, ToolCall, ToolChoiceType};
+use crate::v1::chat_completion::{
+    Reasoning, ReasoningEffort, Tool, ToolCall, ToolCallFunction, ToolChoiceType,
+};
 use crate::{
     impl_builder_methods,
     v1::chat_completion::{serialize_tool_choice, ChatCompletionMessage},
@@ -116,6 +118,8 @@ pub struct ChatCompletionStream<S: Stream<Item = Result<bytes::Bytes, reqwest::E
     pub response: S,
     pub buffer: String,
     pub first_chunk: bool,
+    #[doc(hidden)]
+    pub pending_tool_calls: HashMap<usize, ToolCall>,
 }
 
 impl<S> ChatCompletionStream<S>
@@ -138,6 +142,61 @@ where
             (None, Some(n_idx)) => Some((n_idx, 2)),
             (None, None) => None,
         }
+    }
+
+    fn merge_tool_call_delta(&mut self, delta: &Value) {
+        let index = delta
+            .get("index")
+            .and_then(|index| index.as_u64())
+            .unwrap_or(0) as usize;
+
+        let tool_call = self
+            .pending_tool_calls
+            .entry(index)
+            .or_insert_with(|| ToolCall {
+                id: String::new(),
+                r#type: String::new(),
+                function: ToolCallFunction {
+                    name: None,
+                    arguments: None,
+                },
+            });
+
+        if let Some(id) = delta.get("id").and_then(|id| id.as_str()) {
+            tool_call.id = id.to_string();
+        }
+
+        if let Some(kind) = delta.get("type").and_then(|kind| kind.as_str()) {
+            tool_call.r#type = kind.to_string();
+        }
+
+        if let Some(function) = delta.get("function") {
+            if let Some(name) = function.get("name").and_then(|name| name.as_str()) {
+                tool_call.function.name = Some(name.to_string());
+            }
+
+            if let Some(arguments) = function
+                .get("arguments")
+                .and_then(|arguments| arguments.as_str())
+            {
+                tool_call
+                    .function
+                    .arguments
+                    .get_or_insert_with(String::new)
+                    .push_str(arguments);
+            }
+        }
+    }
+
+    fn take_pending_tool_calls(&mut self) -> Vec<ToolCall> {
+        let mut pending_tool_calls = std::mem::take(&mut self.pending_tool_calls)
+            .into_iter()
+            .collect::<Vec<_>>();
+        pending_tool_calls.sort_by_key(|(index, _)| *index);
+        pending_tool_calls
+            .into_iter()
+            .map(|(_, tool_call)| tool_call)
+            .collect()
     }
 
     fn next_response_from_buffer(&mut self) -> Option<ChatCompletionStreamResponse> {
@@ -171,38 +230,43 @@ where
 
             match serde_json::from_str::<Value>(&data_payload) {
                 Ok(json) => {
-                    if let Some(delta) = json
-                        .get("choices")
-                        .and_then(|choices| choices.get(0))
-                        .and_then(|choice| choice.get("delta"))
-                    {
-                        if let Some(tool_call_response) = delta
-                            .get("tool_calls")
-                            .and_then(|tool_calls| tool_calls.as_array())
-                            .map(|tool_calls_array| {
-                                tool_calls_array
-                                    .iter()
-                                    .filter_map(|v| serde_json::from_value(v.clone()).ok())
-                                    .collect::<Vec<ToolCall>>()
-                            })
-                            .filter(|tool_calls_vec| !tool_calls_vec.is_empty())
-                            .map(ChatCompletionStreamResponse::ToolCall)
-                        {
-                            return Some(tool_call_response);
-                        }
+                    if let Some(choice) = json.get("choices").and_then(|choices| choices.get(0)) {
+                        if let Some(delta) = choice.get("delta") {
+                            if let Some(tool_calls_array) = delta
+                                .get("tool_calls")
+                                .and_then(|tool_calls| tool_calls.as_array())
+                            {
+                                for tool_call in tool_calls_array {
+                                    self.merge_tool_call_delta(tool_call);
+                                }
+                            }
 
-                        if let Some(reasoning) = delta
-                            .get("reasoning")
-                            .or_else(|| delta.get("reasoning_content"))
-                            .and_then(|r| r.as_str())
-                        {
-                            let output = reasoning.replace("\\n", "\n");
-                            return Some(ChatCompletionStreamResponse::Reasoning(output));
-                        }
+                            if choice
+                                .get("finish_reason")
+                                .and_then(|finish_reason| finish_reason.as_str())
+                                == Some("tool_calls")
+                            {
+                                let tool_calls = self.take_pending_tool_calls();
+                                if !tool_calls.is_empty() {
+                                    return Some(ChatCompletionStreamResponse::ToolCall(
+                                        tool_calls,
+                                    ));
+                                }
+                            }
 
-                        if let Some(content) = delta.get("content").and_then(|c| c.as_str()) {
-                            let output = content.replace("\\n", "\n");
-                            return Some(ChatCompletionStreamResponse::Content(output));
+                            if let Some(reasoning) = delta
+                                .get("reasoning")
+                                .or_else(|| delta.get("reasoning_content"))
+                                .and_then(|r| r.as_str())
+                            {
+                                let output = reasoning.replace("\\n", "\n");
+                                return Some(ChatCompletionStreamResponse::Reasoning(output));
+                            }
+
+                            if let Some(content) = delta.get("content").and_then(|c| c.as_str()) {
+                                let output = content.replace("\\n", "\n");
+                                return Some(ChatCompletionStreamResponse::Content(output));
+                            }
                         }
                     }
                 }
@@ -382,6 +446,7 @@ mod tests {
             response: futures_util::stream::empty(),
             buffer: "data: {\"choices\":[{\"delta\":{\"reasoning\":\"step 1\"}}]}\n\n".to_string(),
             first_chunk: false,
+            pending_tool_calls: HashMap::new(),
         };
 
         let response = stream.next_response_from_buffer();
@@ -391,5 +456,46 @@ mod tests {
             }
             _ => panic!("Expected reasoning delta"),
         }
+    }
+
+    #[test]
+    fn test_stream_merges_openrouter_tool_call_argument_deltas() {
+        let mut stream = ChatCompletionStream {
+            response: futures_util::stream::empty(),
+            buffer: concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tool_calculator_GT3wtNXPIQdnMULTD196\",\"type\":\"function\",\"function\":{\"name\":\"calculator\",\"arguments\":\"\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"a\\\":17,\\\"action\\\":\\\"add\\\",\\\"b\\\":3}\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"\",\"role\":\"assistant\",\"reasoning\":null},\"finish_reason\":\"tool_calls\",\"native_finish_reason\":\"STOP\"}]}\n\n",
+                "data: [DONE]\n\n",
+            )
+            .to_string(),
+            first_chunk: false,
+            pending_tool_calls: HashMap::new(),
+        };
+
+        let mut emitted_tool_calls = Vec::new();
+        while let Some(response) = stream.next_response_from_buffer() {
+            match response {
+                ChatCompletionStreamResponse::ToolCall(tool_calls) => {
+                    emitted_tool_calls.extend(tool_calls);
+                }
+                ChatCompletionStreamResponse::Done => break,
+                ChatCompletionStreamResponse::Content(_)
+                | ChatCompletionStreamResponse::Reasoning(_) => {}
+            }
+        }
+
+        assert_eq!(
+            emitted_tool_calls.len(),
+            1,
+            "expected one complete OpenRouter tool call, got {emitted_tool_calls:#?}"
+        );
+        let tool_call = &emitted_tool_calls[0];
+        assert_eq!(tool_call.id, "tool_calculator_GT3wtNXPIQdnMULTD196");
+        assert_eq!(tool_call.function.name.as_deref(), Some("calculator"));
+        assert_eq!(
+            tool_call.function.arguments.as_deref(),
+            Some(r#"{"a":17,"action":"add","b":3}"#)
+        );
     }
 }
