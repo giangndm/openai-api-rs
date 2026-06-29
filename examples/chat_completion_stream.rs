@@ -26,6 +26,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut result = client.chat_completion_stream(req).await?;
     while let Some(response) = result.next().await {
         match response.clone() {
+            ChatCompletionStreamResponse::HttpConnected => {
+                println!("HTTP Connected");
+            }
+            ChatCompletionStreamResponse::PrefillDone => {
+                println!("Prefill Done");
+            }
             ChatCompletionStreamResponse::ToolCall(toolcalls) => {
                 println!("Tool Call: {:?}", toolcalls);
             }
@@ -34,6 +40,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             ChatCompletionStreamResponse::Content(content) => {
                 println!("Content: {:?}", content);
+            }
+            ChatCompletionStreamResponse::Usage(usage) => {
+                println!("Usage: {:?}", usage);
             }
             ChatCompletionStreamResponse::Done => {
                 println!("Done");

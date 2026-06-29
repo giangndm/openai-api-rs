@@ -108,9 +108,12 @@ impl_builder_methods!(
 
 #[derive(Debug, Clone)]
 pub enum ChatCompletionStreamResponse {
+    HttpConnected,
+    PrefillDone,
     Content(String),
     Reasoning(String),
     ToolCall(Vec<ToolCall>),
+    Usage(crate::v1::common::Usage),
     Done,
 }
 
@@ -118,6 +121,8 @@ pub struct ChatCompletionStream<S: Stream<Item = Result<bytes::Bytes, reqwest::E
     pub response: S,
     pub buffer: String,
     pub first_chunk: bool,
+    pub prefill_done_emitted: bool,
+    pub pending_response: Option<ChatCompletionStreamResponse>,
     #[doc(hidden)]
     pub pending_tool_calls: HashMap<usize, ToolCall>,
 }
@@ -204,10 +209,19 @@ where
             let event = self.buffer[..idx].to_owned();
             self.buffer = self.buffer[idx + delimiter_len..].to_owned();
 
+            let mut event_name = None;
             let mut data_payload = String::new();
             for line in event.lines() {
                 let trimmed_line = line.trim_end_matches('\r');
-                if let Some(content) = trimmed_line
+                if let Some(event_lbl) = trimmed_line
+                    .strip_prefix("event: ")
+                    .or_else(|| trimmed_line.strip_prefix("event:"))
+                {
+                    let name = event_lbl.trim();
+                    if !name.is_empty() {
+                        event_name = Some(name.to_string());
+                    }
+                } else if let Some(content) = trimmed_line
                     .strip_prefix("data: ")
                     .or_else(|| trimmed_line.strip_prefix("data:"))
                 {
@@ -221,6 +235,16 @@ where
             }
 
             if data_payload.is_empty() {
+                let is_connected_event = event_name.as_deref() == Some("connected");
+                let is_prefill_done_event = event_name.as_deref() == Some("prefill_done");
+
+                if is_connected_event {
+                    return Some(ChatCompletionStreamResponse::HttpConnected);
+                }
+                if is_prefill_done_event {
+                    self.prefill_done_emitted = true;
+                    return Some(ChatCompletionStreamResponse::PrefillDone);
+                }
                 continue;
             }
 
@@ -230,6 +254,39 @@ where
 
             match serde_json::from_str::<Value>(&data_payload) {
                 Ok(json) => {
+                    let mut usage_response = None;
+                    if let Some(usage_val) = json.get("usage") {
+                        if let Ok(usage) = serde_json::from_value::<crate::v1::common::Usage>(usage_val.clone()) {
+                            usage_response = Some(ChatCompletionStreamResponse::Usage(usage));
+                        }
+                    }
+
+                    let mut is_connected_event = event_name.as_deref() == Some("connected");
+                    let mut is_prefill_done_event = event_name.as_deref() == Some("prefill_done");
+
+                    if let Some(event_type) = json.get("event").and_then(|e| e.as_str()) {
+                        match event_type {
+                            "connected" => is_connected_event = true,
+                            "prefill_done" => is_prefill_done_event = true,
+                            _ => {}
+                        }
+                    }
+
+                    if is_connected_event {
+                        if let Some(ur) = usage_response {
+                            self.pending_response = Some(ur);
+                        }
+                        return Some(ChatCompletionStreamResponse::HttpConnected);
+                    }
+
+                    if is_prefill_done_event {
+                        self.prefill_done_emitted = true;
+                        if let Some(ur) = usage_response {
+                            self.pending_response = Some(ur);
+                        }
+                        return Some(ChatCompletionStreamResponse::PrefillDone);
+                    }
+
                     if let Some(choice) = json.get("choices").and_then(|choices| choices.get(0)) {
                         if let Some(delta) = choice.get("delta") {
                             if let Some(tool_calls_array) = delta
@@ -248,6 +305,9 @@ where
                             {
                                 let tool_calls = self.take_pending_tool_calls();
                                 if !tool_calls.is_empty() {
+                                    if let Some(ur) = usage_response {
+                                        self.pending_response = Some(ur);
+                                    }
                                     return Some(ChatCompletionStreamResponse::ToolCall(
                                         tool_calls,
                                     ));
@@ -260,14 +320,36 @@ where
                                 .and_then(|r| r.as_str())
                             {
                                 let output = reasoning.replace("\\n", "\n");
-                                return Some(ChatCompletionStreamResponse::Reasoning(output));
+                                let res = ChatCompletionStreamResponse::Reasoning(output);
+                                if !self.prefill_done_emitted {
+                                    self.prefill_done_emitted = true;
+                                    self.pending_response = Some(res);
+                                    return Some(ChatCompletionStreamResponse::PrefillDone);
+                                }
+                                if let Some(ur) = usage_response {
+                                    self.pending_response = Some(ur);
+                                }
+                                return Some(res);
                             }
 
                             if let Some(content) = delta.get("content").and_then(|c| c.as_str()) {
                                 let output = content.replace("\\n", "\n");
-                                return Some(ChatCompletionStreamResponse::Content(output));
+                                let res = ChatCompletionStreamResponse::Content(output);
+                                if !self.prefill_done_emitted {
+                                    self.prefill_done_emitted = true;
+                                    self.pending_response = Some(res);
+                                    return Some(ChatCompletionStreamResponse::PrefillDone);
+                                }
+                                if let Some(ur) = usage_response {
+                                    self.pending_response = Some(ur);
+                                }
+                                return Some(res);
                             }
                         }
+                    }
+
+                    if let Some(ur) = usage_response {
+                        return Some(ur);
                     }
                 }
                 Err(error) => {
@@ -286,6 +368,15 @@ impl<S: Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Unpin> Stream
     type Item = ChatCompletionStreamResponse;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.first_chunk {
+            self.first_chunk = false;
+            return Poll::Ready(Some(ChatCompletionStreamResponse::HttpConnected));
+        }
+
+        if let Some(pending) = self.pending_response.take() {
+            return Poll::Ready(Some(pending));
+        }
+
         loop {
             if let Some(response) = self.next_response_from_buffer() {
                 return Poll::Ready(Some(response));
@@ -295,9 +386,6 @@ impl<S: Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Unpin> Stream
                 Poll::Ready(Some(Ok(chunk))) => {
                     let chunk_str = String::from_utf8_lossy(&chunk).to_string();
 
-                    if self.first_chunk {
-                        self.first_chunk = false;
-                    }
                     self.buffer.push_str(&chunk_str);
                 }
                 Poll::Ready(Some(Err(error))) => {
@@ -446,6 +534,8 @@ mod tests {
             response: futures_util::stream::empty(),
             buffer: "data: {\"choices\":[{\"delta\":{\"reasoning\":\"step 1\"}}]}\n\n".to_string(),
             first_chunk: false,
+            prefill_done_emitted: true,
+            pending_response: None,
             pending_tool_calls: HashMap::new(),
         };
 
@@ -470,6 +560,8 @@ mod tests {
             )
             .to_string(),
             first_chunk: false,
+            prefill_done_emitted: true,
+            pending_response: None,
             pending_tool_calls: HashMap::new(),
         };
 
@@ -480,8 +572,7 @@ mod tests {
                     emitted_tool_calls.extend(tool_calls);
                 }
                 ChatCompletionStreamResponse::Done => break,
-                ChatCompletionStreamResponse::Content(_)
-                | ChatCompletionStreamResponse::Reasoning(_) => {}
+                _ => {}
             }
         }
 
@@ -497,5 +588,182 @@ mod tests {
             tool_call.function.arguments.as_deref(),
             Some(r#"{"a":17,"action":"add","b":3}"#)
         );
+    }
+
+    #[tokio::test]
+    async fn test_poll_next_events() {
+        use futures_util::StreamExt;
+        
+        let chunk1 = bytes::Bytes::from("data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n");
+        let chunk2 = bytes::Bytes::from("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n");
+        let chunk3 = bytes::Bytes::from("data: [DONE]\n\n");
+        
+        let inner_stream = futures_util::stream::iter(vec![
+            Ok::<_, reqwest::Error>(chunk1),
+            Ok::<_, reqwest::Error>(chunk2),
+            Ok::<_, reqwest::Error>(chunk3),
+        ]);
+        
+        let mut stream = ChatCompletionStream {
+            response: inner_stream,
+            buffer: String::new(),
+            first_chunk: true,
+            prefill_done_emitted: false,
+            pending_response: None,
+            pending_tool_calls: HashMap::new(),
+        };
+
+        // 1. First event should be HttpConnected
+        let event = stream.next().await.unwrap();
+        assert!(matches!(event, ChatCompletionStreamResponse::HttpConnected));
+
+        // 2. Next event should be PrefillDone
+        let event = stream.next().await.unwrap();
+        assert!(matches!(event, ChatCompletionStreamResponse::PrefillDone));
+
+        // 3. Next event should be Content("hello")
+        let event = stream.next().await.unwrap();
+        match event {
+            ChatCompletionStreamResponse::Content(content) => assert_eq!(content, "hello"),
+            _ => panic!("Expected content"),
+        }
+
+        // 4. Next event should be Usage
+        let event = stream.next().await.unwrap();
+        match event {
+            ChatCompletionStreamResponse::Usage(usage) => {
+                assert_eq!(usage.prompt_tokens, 10);
+                assert_eq!(usage.completion_tokens, 5);
+                assert_eq!(usage.total_tokens, 15);
+            }
+            _ => panic!("Expected Usage"),
+        }
+
+        // 5. Next event should be Done
+        let event = stream.next().await.unwrap();
+        assert!(matches!(event, ChatCompletionStreamResponse::Done));
+    }
+
+    #[tokio::test]
+    async fn test_mixed_choices_and_usage() {
+        use futures_util::StreamExt;
+        
+        let chunk1 = bytes::Bytes::from("data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n");
+        let chunk2 = bytes::Bytes::from("data: [DONE]\n\n");
+        
+        let inner_stream = futures_util::stream::iter(vec![
+            Ok::<_, reqwest::Error>(chunk1),
+            Ok::<_, reqwest::Error>(chunk2),
+        ]);
+        
+        let mut stream = ChatCompletionStream {
+            response: inner_stream,
+            buffer: String::new(),
+            first_chunk: false,
+            prefill_done_emitted: true,
+            pending_response: None,
+            pending_tool_calls: HashMap::new(),
+        };
+
+        // 1. Next event should be Content("hello")
+        let event = stream.next().await.unwrap();
+        match event {
+            ChatCompletionStreamResponse::Content(content) => assert_eq!(content, "hello"),
+            _ => panic!("Expected content, got {:?}", event),
+        }
+
+        // 2. Next event should be Usage, buffered from the same chunk
+        let event = stream.next().await.unwrap();
+        match event {
+            ChatCompletionStreamResponse::Usage(usage) => {
+                assert_eq!(usage.prompt_tokens, 10);
+                assert_eq!(usage.completion_tokens, 5);
+                assert_eq!(usage.total_tokens, 15);
+            }
+            _ => panic!("Expected Usage, got {:?}", event),
+        }
+
+        // 3. Next event should be Done
+        let event = stream.next().await.unwrap();
+        assert!(matches!(event, ChatCompletionStreamResponse::Done));
+    }
+
+    #[tokio::test]
+    async fn test_sse_level_events() {
+        use futures_util::StreamExt;
+        
+        let chunk1 = bytes::Bytes::from("event: connected\ndata: {}\n\n");
+        let chunk2 = bytes::Bytes::from("event: prefill_done\ndata: {}\n\n");
+        let chunk3 = bytes::Bytes::from("data: {\"choices\":[{\"delta\":{\"content\":\"world\"}}]}\n\n");
+        let chunk4 = bytes::Bytes::from("data: [DONE]\n\n");
+        
+        let inner_stream = futures_util::stream::iter(vec![
+            Ok::<_, reqwest::Error>(chunk1),
+            Ok::<_, reqwest::Error>(chunk2),
+            Ok::<_, reqwest::Error>(chunk3),
+            Ok::<_, reqwest::Error>(chunk4),
+        ]);
+        
+        let mut stream = ChatCompletionStream {
+            response: inner_stream,
+            buffer: String::new(),
+            first_chunk: false,
+            prefill_done_emitted: false,
+            pending_response: None,
+            pending_tool_calls: HashMap::new(),
+        };
+
+        // 1. Next event should be HttpConnected from chunk1
+        let event = stream.next().await.unwrap();
+        assert!(matches!(event, ChatCompletionStreamResponse::HttpConnected));
+
+        // 2. Next event should be PrefillDone from chunk2
+        let event = stream.next().await.unwrap();
+        assert!(matches!(event, ChatCompletionStreamResponse::PrefillDone));
+
+        // 3. Next event should be Content("world") directly, without triggering duplicate PrefillDone
+        let event = stream.next().await.unwrap();
+        match event {
+            ChatCompletionStreamResponse::Content(content) => assert_eq!(content, "world"),
+            _ => panic!("Expected content, got {:?}", event),
+        }
+
+        // 4. Next event should be Done
+        let event = stream.next().await.unwrap();
+        assert!(matches!(event, ChatCompletionStreamResponse::Done));
+    }
+
+    #[tokio::test]
+    async fn test_dataless_sse_events() {
+        use futures_util::StreamExt;
+        
+        // Test SSE events with no data: block, just event: connected and event: prefill_done
+        let chunk1 = bytes::Bytes::from("event: connected\n\n");
+        let chunk2 = bytes::Bytes::from("event: prefill_done\n\n");
+        let chunk3 = bytes::Bytes::from("data: [DONE]\n\n");
+        
+        let inner_stream = futures_util::stream::iter(vec![
+            Ok::<_, reqwest::Error>(chunk1),
+            Ok::<_, reqwest::Error>(chunk2),
+            Ok::<_, reqwest::Error>(chunk3),
+        ]);
+        
+        let mut stream = ChatCompletionStream {
+            response: inner_stream,
+            buffer: String::new(),
+            first_chunk: false,
+            prefill_done_emitted: false,
+            pending_response: None,
+            pending_tool_calls: HashMap::new(),
+        };
+
+        let event = stream.next().await.unwrap();
+        assert!(matches!(event, ChatCompletionStreamResponse::HttpConnected));
+
+        let event = stream.next().await.unwrap();
+        assert!(matches!(event, ChatCompletionStreamResponse::PrefillDone));
+
+        let event = stream.next().await.unwrap();
+        assert!(matches!(event, ChatCompletionStreamResponse::Done));
     }
 }
