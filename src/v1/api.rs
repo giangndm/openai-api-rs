@@ -371,6 +371,8 @@ impl OpenAIClient {
                 response: Box::pin(response.bytes_stream()),
                 buffer: String::new(),
                 first_chunk: true,
+                prefill_done_emitted: false,
+                pending_response: None,
                 pending_tool_calls: HashMap::new(),
             })
         } else {
